@@ -635,6 +635,10 @@ def flags_from_rows(vol, extents, punches, journals, scrubs, snaps) -> dict[str,
     ext_bad: list[str] = []
     norm: list[dict[str, Any]] = []
     for item in extents or []:
+        # 挂着越界徽的影子段，即使几何已改合法，在清界前也不得计入干净区段。
+        if str(item.get("status") or "") == "越界":
+            ext_bad.append("区段 " + str(item.get("ext_code") or "") + " 挂越界徽，清界前不得升正")
+            continue
         if cap <= 0:
             ext_bad.append("卷容量无效")
             continue

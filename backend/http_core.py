@@ -11,6 +11,7 @@ from auth import ensure_users, login, user_of
 from db import ensure_db
 from seed import seed_data
 from services import API_MAP, FIRST_PAGE, GATE_MOD
+from services import cutover_svc
 from services.policy import policy_bundle
 from session_util import COOKIE, current_user, require_login, require_write
 
@@ -127,6 +128,28 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError as exc:
             return _denied(exc)
         return json_bytes(gate.board()) + (None, None, None)
+    if method == "GET" and path.startswith("/api/gate/boundary"):
+        try:
+            require_login(req)
+        except PermissionError as exc:
+            return _denied(exc)
+        from services.boundary_svc import boundary_overview, volume_ledger
+        ref = req.query.get("ref") or ""
+        data = volume_ledger(ref) if ref else boundary_overview()
+        return json_bytes(data) + (None, None, None)
+    if method == "GET" and path == "/api/gate/cutover":
+        try:
+            require_login(req)
+        except PermissionError as exc:
+            return _denied(exc)
+        return json_bytes(cutover_svc.traffic_light()) + (None, None, None)
+    if method == "POST" and path == "/api/gate/cutover/reset":
+        try:
+            require_write(req)
+        except PermissionError as exc:
+            return _denied(exc)
+        cutover_svc.reset()
+        return json_bytes({"ok": True, "cutover": cutover_svc.traffic_light()}) + (None, None, None)
     if method == "POST" and path == "/api/gate/probe":
         try:
             require_login(req)
@@ -210,10 +233,16 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             except PermissionError as exc:
                 return _denied(exc)
             svc = import_module("services." + modname)
+            cutover_svc.record_attempt()
             try:
                 item = svc.create_item(body or {}, user["username"])
             except ValueError as exc:
+                cutover_svc.record_reject(exc)
                 return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+            except Exception as exc:  # 真正的 500：切流健康灯转红
+                cutover_svc.record_server_error(exc)
+                raise
+            cutover_svc.record_ok()
             return json_bytes({"item": item}) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -226,10 +255,16 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             except (IndexError, ValueError):
                 return json_bytes({"error": "bad id"}, 400) + (None, None, None)
             svc = import_module("services." + modname)
+            cutover_svc.record_attempt()
             try:
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), user["username"])
             except ValueError as exc:
+                cutover_svc.record_reject(exc)
                 return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+            except Exception as exc:
+                cutover_svc.record_server_error(exc)
+                raise
+            cutover_svc.record_ok()
             return json_bytes({"item": item}) + (None, None, None)
 
     return 404, b"not found", "text/plain", None, None, None

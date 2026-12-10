@@ -5,18 +5,19 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_serialized
+from services.boundary_svc import assert_extent_host_clear
 from services.policy import validate_status
 
-def domain_guard(data: dict[str, Any]) -> dict[str, Any]:
-    """打洞起点和长度都要按 8 扇区对齐，并且整段落在宿主区段里面。"""
+
+def _check_punch_geometry(conn, data: dict[str, Any]) -> dict[str, Any]:
+    """持锁连接上复核打洞几何：对齐且整段落在宿主区段内。"""
     from services.map_core import validate_punch
     ext_code = str(data.get("ext_code") or "")
-    with connect() as conn:
-        ext = conn.execute(
-            "SELECT start_lba, length_sec FROM extent_alloc WHERE ext_code=?",
-            (ext_code,),
-        ).fetchone()
+    ext = conn.execute(
+        "SELECT start_lba, length_sec FROM extent_alloc WHERE ext_code=?",
+        (ext_code,),
+    ).fetchone()
     if not ext:
         raise ValueError("区段不存在")
     res = validate_punch(data.get("hole_lba"), data.get("hole_len"), ext["start_lba"], ext["length_sec"])
@@ -25,6 +26,15 @@ def domain_guard(data: dict[str, Any]) -> dict[str, Any]:
     data["hole_lba"] = float(res["start"])
     data["hole_len"] = float(res["length"])
     return data
+
+
+def domain_guard(data: dict[str, Any]) -> dict[str, Any]:
+    """打洞起点和长度都要按 8 扇区对齐，并且整段落在宿主区段里面。
+
+    独立校验入口保留；落库写路径在写锁内再复核，并加越界宿主硬闸。
+    """
+    with connect() as conn:
+        return _check_punch_geometry(conn, data)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -43,30 +53,34 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
     data.setdefault("status", "草稿")
     data.setdefault("note", "")
-    data = domain_guard(data)
-    validate_status("punch_hole", str(data.get("status") or ""))
-    for key in ['punch_code', 'ext_code', 'hole_lba', 'hole_len']:
-        if data.get(key) in (None, ""):
-            raise ValueError(str(key) + "不能为空")
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
+    for key in ['punch_code', 'ext_code', 'hole_lba', 'hole_len']:
+        if data.get(key) in (None, ""):
+            raise ValueError(str(key) + "不能为空")
     cols = ['punch_code', 'ext_code', 'hole_lba', 'hole_len', 'status', 'note', 'actor', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO punch_hole (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-                values,
-            )
-            item_id = int(cur.lastrowid)
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("编号已存在") from exc
-    audit("punch_hole", item_id, "create", "打洞回收写入", actor)
-    item = get_item(item_id)
+    # 与区段写口同一把串行锁：区段写口与打洞写口双会话顶撞时按序落库，不会双写。
+    with write_serialized():
+        validate_status("punch_hole", str(data.get("status") or ""))
+        # 失败测乙封口：宿主是越界影子段时硬拦，打洞不得落到空心映射、不得预占回收额度。
+        assert_extent_host_clear(str(data.get("ext_code") or ""))
+        with connect() as conn:
+            _check_punch_geometry(conn, data)
+            values = [data.get(c) for c in cols]
+            placeholders = ", ".join("?" for _ in cols)
+            try:
+                cur = conn.execute(
+                    "INSERT INTO punch_hole (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                    values,
+                )
+                item_id = int(cur.lastrowid)
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("编号已存在") from exc
+        item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
+    audit("punch_hole", item_id, "create", "打洞回收写入", actor)
     return item
 
 
@@ -74,18 +88,27 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("punch_hole", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE punch_hole SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-    audit("punch_hole", item_id, "status", str(old.get("status")) + " -> " + status, actor)
-    item = get_item(item_id)
+    with write_serialized():
+        old = get_item(item_id)
+        if not old:
+            raise ValueError("记录不存在")
+        # 挂“已打洞”正式回收灯前，宿主区段必须仍是干净正式段，杜绝假绿。
+        if status == "已打洞":
+            # 自身仍挂阻断/越界/未对齐徽的打洞，清界前不得翻成已打洞假绿。
+            if str(old.get("status") or "") in ("越界", "未对齐", "阻断"):
+                raise ValueError(
+                    "打洞 " + str(old.get("punch_code") or "") + " 仍挂" + str(old.get("status")) + "徽，清界前不得记已打洞"
+                )
+            assert_extent_host_clear(str(old.get("ext_code") or ""))
+        with connect() as conn:
+            conn.execute(
+                "UPDATE punch_hole SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+        item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
+    audit("punch_hole", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     return item
 
 

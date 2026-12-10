@@ -59,6 +59,8 @@ window.SM = {
         el.querySelectorAll("input,button,select,textarea").forEach((node) => { node.disabled = true; });
       });
     }
+    // 记录只读锁，越界灯清界时不得把只读控件重新启用
+    document.querySelectorAll("[data-write-only]").forEach((el) => this.markReadonlyLock(el));
     this.renderChainHint();
   },
   renderChainHint() {
@@ -109,6 +111,92 @@ window.SM = {
     el.innerHTML = "<table><thead><tr>" + keys.map((k) => "<th>" + k + "</th>").join("") + "</tr></thead><tbody>" +
       rows.map((row) => "<tr>" + keys.map((k) => "<td>" + SM.cell(k, row[k]) + "</td>").join("") + "</tr>").join("") +
       "</tbody></table>";
+  },
+  // —— 越界总账：卷册登记/区段分配/打洞回收三面同读同拦，同一套现行灯 ——
+  async loadBoundary(ref) {
+    const url = "/api/gate/boundary" + (ref ? ("?ref=" + encodeURIComponent(ref)) : "");
+    return this.get(url);
+  },
+  renderBoundary(el, ledger) {
+    if (!el || !ledger) return;
+    const blocked = !!ledger.blocked;
+    const light = blocked ? "红" : "绿";
+    const cls = blocked ? "warn" : "ok";
+    let html = "<div class='boundary-bar " + (blocked ? "is-blocked" : "is-clear") + "'>" +
+      "<span class='chip " + cls + "'>越界现行灯：" + light + "</span>" +
+      "<span class='chip " + cls + "'>正式段计数 " + (ledger.formal_count || 0) + "</span>" +
+      "<span class='chip'>可回收 " + (ledger.reclaimable_sectors || 0) + " 扇区</span>" +
+      "<span class='chip warn'>回收额度锁 " + (ledger.locked_sectors || 0) + " 扇区</span>" +
+      (ledger.cutover ? ("<span class='chip " + (ledger.cutover.light === "绿" ? "ok" : "warn") + "'>切流 " + ledger.cutover.light + "（" + (ledger.cutover.ok_count || 0) + " 成 / " + (ledger.cutover.server_error || 0) + " 败）</span>") : "") +
+      "</div>";
+    const reasons = ledger.reasons || [];
+    if (reasons.length) {
+      html += "<ul class='boundary-reasons'>" + reasons.slice(0, 8).map((r) => "<li>" + this.esc(r) + "</li>").join("") + "</ul>";
+    }
+    el.innerHTML = html;
+  },
+  renderGlobalBoundary(el, overview) {
+    if (!el || !overview) return;
+    const blocked = overview.global_light === "红";
+    let html = "<div class='boundary-bar " + (blocked ? "is-blocked" : "is-clear") + "'>" +
+      "<span class='chip " + (blocked ? "warn" : "ok") + "'>全局越界灯：" + overview.global_light + "</span>" +
+      (overview.blocked_volumes && overview.blocked_volumes.length
+        ? "<span class='chip warn'>阻断卷 " + overview.blocked_volumes.join(", ") + "</span>"
+        : "<span class='chip ok'>无阻断卷</span>") +
+      (overview.cutover ? ("<span class='chip " + (overview.cutover.light === "绿" ? "ok" : "warn") + "'>切流 " + overview.cutover.light + "</span>") : "") +
+      "</div>";
+    el.innerHTML = html;
+  },
+  // 写口灰死：blocked 时三面提交钮禁用并给拒因；清界后只亮可推进绿灯。
+  // 不覆盖只读账号自身的禁用态：只在 mapper 可写控件上加/去越界锁。
+  applyWriteGate(formEl, blocked, reasonText) {
+    if (!formEl) return;
+    const btn = formEl.querySelector("button[type='submit']");
+    if (btn && !btn.dataset.originText) btn.dataset.originText = btn.textContent;
+    const writableNodes = Array.from(formEl.querySelectorAll("input,button,select,textarea"))
+      .filter((n) => !n.dataset.readonlyLocked);
+    if (blocked) {
+      formEl.dataset.boundaryLocked = "1";
+      formEl.classList.add("form-locked");
+      writableNodes.forEach((n) => {
+        if (!n.dataset.boundaryDisabled) n.dataset.boundaryDisabled = n.disabled ? "keep" : "1";
+        n.disabled = true;
+      });
+      if (btn) { btn.classList.add("gate-locked"); btn.textContent = "写口灰死：先清越界"; }
+      let note = formEl.querySelector(".gate-note");
+      if (!note) {
+        note = document.createElement("p");
+        note.className = "gate-note flash err";
+        formEl.prepend(note);
+      }
+      note.textContent = "LBA-OOB 未清，正式挂靠与打洞写口已灰死。" + (reasonText || "");
+    } else {
+      delete formEl.dataset.boundaryLocked;
+      formEl.classList.remove("form-locked");
+      writableNodes.forEach((n) => {
+        if (n.dataset.boundaryDisabled === "1") n.disabled = false;
+        delete n.dataset.boundaryDisabled;
+      });
+      if (btn) { btn.classList.remove("gate-locked"); btn.textContent = btn.dataset.originText || btn.textContent; }
+      const note = formEl.querySelector(".gate-note");
+      if (note) note.remove();
+    }
+  },
+  // 标记只读账号锁定的控件，避免清界后被误启用
+  markReadonlyLock(formEl) {
+    if (!formEl) return;
+    formEl.querySelectorAll("input,button,select,textarea").forEach((n) => {
+      if (n.disabled) n.dataset.readonlyLocked = "1";
+    });
+  },
+  rememberSubmitText(formEl) {
+    const btn = formEl && formEl.querySelector("button[type='submit']");
+    if (btn && !btn.dataset.originText) btn.dataset.originText = btn.textContent;
+  },
+  esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
   },
   flash(msg, isErr) {
     const bar = document.getElementById("flash-bar");

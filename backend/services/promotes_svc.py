@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_serialized
 from services.policy import validate_status
 
 def domain_guard(data: dict[str, Any]) -> dict[str, Any]:
@@ -50,19 +50,20 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['promo_code', 'snap_code', 'signer', 'gate_note', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO promote_sign (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-                values,
-            )
-            item_id = int(cur.lastrowid)
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("编号已存在") from exc
-    audit("promote_sign", item_id, "create", "升正放行写入", actor)
-    item = get_item(item_id)
+    with write_serialized():
+        with connect() as conn:
+            try:
+                cur = conn.execute(
+                    "INSERT INTO promote_sign (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                    values,
+                )
+                item_id = int(cur.lastrowid)
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("编号已存在") from exc
+        item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
+    audit("promote_sign", item_id, "create", "升正放行写入", actor)
     return item
 
 
@@ -70,26 +71,27 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("promote_sign", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
+    with write_serialized():
+        old = get_item(item_id)
+        if not old:
+            raise ValueError("记录不存在")
 
-    if status == "已升正":
-        from services.map_core import promote_gate
-        from services.map_gate import flags_for_snap
-        flags = flags_for_snap(str(old.get("snap_code") or ""))
-        gate = promote_gate(flags)
-        if not gate.get("ready"):
-            raise ValueError("升正被挡住")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE promote_sign SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-    audit("promote_sign", item_id, "status", str(old.get("status")) + " -> " + status, actor)
-    item = get_item(item_id)
+        if status == "已升正":
+            from services.map_core import promote_gate
+            from services.map_gate import flags_for_snap
+            flags = flags_for_snap(str(old.get("snap_code") or ""))
+            gate = promote_gate(flags)
+            if not gate.get("ready"):
+                raise ValueError("升正被挡住")
+        with connect() as conn:
+            conn.execute(
+                "UPDATE promote_sign SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+        item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
+    audit("promote_sign", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     return item
 
 

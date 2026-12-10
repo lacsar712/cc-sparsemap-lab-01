@@ -3,8 +3,24 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+# 映射写路径全局串行锁：两名映射员同抢一键时，
+# “读边界 -> 校验 -> 落库”整段在同一临界区里跑，杜绝双写成双份正式号。
+# 可重入：同一写请求内层再取锁（如打洞挂靠区段）不会自死锁。
+WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def write_serialized():
+    WRITE_LOCK.acquire()
+    try:
+        yield
+    finally:
+        WRITE_LOCK.release()
 
 
 def data_dir() -> Path:
@@ -147,8 +163,14 @@ class _Conn:
 def connect() -> _Conn:
     folder = data_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(folder / "sparsemap.sqlite3", timeout=5)
+    conn = sqlite3.connect(folder / "sparsemap.sqlite3", timeout=30)
     conn.row_factory = sqlite3.Row
+    # 在线切流下多读单写更稳；busy_timeout 让锁等待而不是立刻报 database is locked。
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
     return _Conn(conn)
 
 

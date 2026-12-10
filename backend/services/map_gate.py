@@ -76,6 +76,10 @@ def snapshot(ref: str = "") -> dict[str, Any]:
     digest = ""
     if extents:
         digest = pin_digest([{"start": row["start_lba"], "length": row["length_sec"]} for row in extents])
+    from services.boundary_svc import volume_ledger
+    from services.cutover_svc import traffic_light
+
+    boundary = volume_ledger(chosen) if chosen else None
     return {
         "ref": chosen,
         "volume": vol,
@@ -88,6 +92,8 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         "layout": layout,
         "pin": digest,
         "readiness": promote_gate(flags),
+        "boundary": boundary,
+        "cutover": traffic_light(),
         "flags": {
             "found": flags.get("found"),
             "volume_ready": flags.get("volume_ready"),
